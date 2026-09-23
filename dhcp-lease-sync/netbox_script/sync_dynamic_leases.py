@@ -17,8 +17,11 @@ sync_dynamic_leases.py):
      subnets.
   4. Creates or updates a matching NetBox IPAddress, tagged
      "dhcp-dynamic", keyed by MAC address via a custom field.
-  5. Deletes any "dhcp-dynamic"-tagged IPAddress whose MAC no longer
-     appears in the current dynamic lease list.
+  5. Skips leases whose IP already exists in NetBox as a static
+     (non-dhcp-dynamic) IPAddress in the same VRF.
+  6. Deletes any "dhcp-dynamic"-tagged IPAddress whose MAC no longer
+     appears in the current dynamic lease list (removing DNS records
+     linked via netbox-plugin-dns first, one savepoint per delete).
 
 Prerequisites in NetBox (create these once, manually, before running):
   - Custom field "dhcp_lease_mac" (type: Text) on object type IPAM > IP Address
@@ -46,6 +49,8 @@ calling the /api/extras/scripts/<name>/ endpoint with schedule_at).
 """
 
 import requests
+
+from django.db import transaction
 
 from extras.scripts import Script, StringVar, BooleanVar
 from extras.models import Tag
@@ -158,6 +163,23 @@ class SyncDynamicLeases(Script):
         # single-VRF-per-subnet setup like this one that's not an issue.
         return max(matches, key=lambda p: p.prefix.prefixlen)
 
+    def find_static_address(self, ip_str, vrf, tag):
+        """
+        Return an existing IPAddress for this IP (same VRF) that is NOT
+        managed by this script (no dhcp-dynamic tag), or None.
+
+        Such an object is the static/manually maintained entry for the
+        host. Creating a dhcp-dynamic duplicate next to it would, via the
+        DNS plugin's IPAM coupling, produce a second identical A record -
+        exactly the situation that later breaks deletion.
+        """
+        return (
+            IPAddress.objects
+            .filter(address__net_host=ip_str, vrf=vrf)
+            .exclude(tags=tag)
+            .first()
+        )
+
     def fetch_existing_dynamic_addresses(self, tag):
         existing = {}
         for ip in IPAddress.objects.filter(tags=tag):
@@ -220,6 +242,31 @@ class SyncDynamicLeases(Script):
         if changed and commit and not dry_run:
             ip.save()
 
+    def delete_linked_dns_records(self, ip):
+        """
+        Remove DNS records that netbox-plugin-dns auto-created for this
+        IP (IPAM coupling) BEFORE deleting the IP itself.
+
+        Otherwise NetBox core's handle_deleted_object() nulls the
+        Record.ipam_ip_address FK and calls Record.save() -> full_clean(),
+        which fails with "There is already an active A record ..." as
+        soon as a second (e.g. static) record with the same name/value
+        exists - and that single exception rolls back the whole run.
+        """
+        try:
+            from netbox_dns.models import Record
+        except ImportError:
+            return 0
+        linked = Record.objects.filter(ipam_ip_address=ip)
+        count = linked.count()
+        for record in linked:
+            self.log_info(
+                f"  DNS: delete linked record {record.name}.{record.zone} "
+                f"{record.type} {record.value}"
+            )
+            record.delete()
+        return count
+
     def delete_stale_addresses(self, existing, current_macs, commit, dry_run):
         for mac, ip in existing.items():
             if mac not in current_macs:
@@ -227,8 +274,18 @@ class SyncDynamicLeases(Script):
                     f"DELETE {ip.address} (mac={mac}) - "
                     "no longer an active dynamic lease"
                 )
-                if commit and not dry_run:
-                    ip.delete()
+                if not commit or dry_run:
+                    continue
+                # Savepoint per object: one failing delete must not
+                # revert every other change of this run.
+                try:
+                    with transaction.atomic():
+                        self.delete_linked_dns_records(ip)
+                        ip.delete()
+                except Exception as exc:
+                    self.log_failure(
+                        f"DELETE {ip.address} (mac={mac}) failed, skipped: {exc}"
+                    )
 
     # ----------------------------------------------------------------
     # Entry point
@@ -252,6 +309,22 @@ class SyncDynamicLeases(Script):
         current_macs = set()
         for lease in dynamic_leases:
             mac = self.normalize_mac(lease["hardwareAddress"])
+
+            # Static IP object already present for this lease address:
+            # skip, and do NOT mark the MAC as current - an older
+            # dhcp-dynamic entry for it is redundant and gets removed
+            # by delete_stale_addresses() below.
+            prefix = self.get_matching_prefix(lease["address"])
+            static = self.find_static_address(lease["address"], prefix.vrf, tag)
+            if static:
+                self.log_info(
+                    f"SKIP {lease['address']} (mac={mac}, "
+                    f"host={lease.get('hostName') or ''}) - static IP "
+                    f"object exists: {static.address} "
+                    f"(dns_name={static.dns_name or '-'})"
+                )
+                continue
+
             current_macs.add(mac)
 
             if mac in existing:
