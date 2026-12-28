@@ -1,105 +1,203 @@
-# netbox-helper-scripts
+# NetBox DHCP Bridge
 
-*(Deutsche Version weiter unten / German version further below)*
+A [NetBox](https://github.com/netbox-community/netbox) plugin that keeps your DHCP
+servers in sync with NetBox. You maintain host reservations in
+[netbox-plugin-dhcp](https://github.com/sys4/netbox-plugin-dhcp), and the plugin
+transfers them within seconds.
 
-## English
+- Writes only what differs and never touches reservations it does not manage
+- Stops if NetBox returns nothing or too many entries would be deleted
+- Restores the previous entry if a change fails, and checks the result
+- Starts by itself after a change in NetBox and at a fixed interval
+- Only shows changes until you allow writing
 
-A small, growing collection of standalone helper scripts for
-[NetBox](https://github.com/netbox-community/netbox) - mostly written to
-scratch a specific itch in my own home/small-business NetBox setup, and
-shared here in case they're useful to anyone else running into the same
-kind of problem.
+| DHCP server           | Status                    |
+|-----------------------|---------------------------|
+| Technitium DNS Server | Supported, tested: 15.6.2 |
 
-There's no grand plan or roadmap here. Scripts get added whenever a new,
-self-contained need comes up. Each one lives in its own subfolder with its
-own README covering what it does and how to set it up - this top-level
-README is just the entry point.
+This is a release candidate. It handles DHCPv4 host reservations. Subnets, pools
+and options are not transferred. The project is independent and not affiliated
+with NetBox Labs, sys4 or Technitium.
 
-### Scripts in this repo
+## Requirements
 
-- [`dhcp-lease-sync/`](./dhcp-lease-sync) - syncs dynamic (non-reserved)
-  DHCP leases from a Technitium DNS Server into NetBox IPAM as tagged,
-  auto-managed `IPAddress` objects, and removes them again once the lease
-  is gone.
+- NetBox 4.7
+- netbox-plugin-dhcp 0.2
+- The `netbox-rq` service for automatic syncs
 
-(More may be added over time - check each subfolder's own README for
-specifics.)
+## Installation
 
-### Who this is for
+Take the address of the version you want from the
+[releases](https://github.com/elvito/netbox-plugin-dhcp-bridge/releases) and add it
+to `/opt/netbox/local_requirements.txt`, so it is kept when you upgrade NetBox:
 
-Anyone running NetBox for a home lab or small business who finds one of
-these scripts solves a problem they also have. Take what's useful, adapt
-it, ignore the rest. Issues/PRs are welcome, but please don't expect
-enterprise-grade support - see the disclaimer below.
+    https://github.com/elvito/netbox-plugin-dhcp-bridge/archive/refs/tags/v1.0.0rc1.zip
 
-### Authorship & disclaimer
+Install it:
 
-Most of the code in this repo was written by **Claude** (Anthropic's AI
-assistant), based on requirements, real-world testing, and iteration done
-interactively with **elvito**. These are personal hobby-project tools,
-built and tested against one specific home/small-business NetBox setup -
-not professionally audited or officially supported software.
+    /opt/netbox/venv/bin/pip install -r /opt/netbox/local_requirements.txt
 
-**No warranty, no liability.** Everything in this repo is provided "as
-is", without warranty of any kind, express or implied (see the `LICENSE`
-file for the formal terms). Use entirely at your own risk. Neither the
-author(s) nor the AI that helped write this code accept any
-responsibility for data loss, misconfiguration, network outages, or any
-other damage that might result from using these scripts. Read the code,
-understand what it does, and test thoroughly (most scripts here support a
-`dry_run` mode for exactly this reason) in your own environment before
-relying on any of it for anything that matters.
+Enable it in `configuration.py`:
 
----
+```python
+PLUGINS = [
+    "netbox_dhcp",
+    "netbox_dhcp_bridge",
+]
+```
 
-## Deutsch
+The plugin has no database tables, so no migration is needed.
 
-Eine kleine, wachsende Sammlung eigenständiger Helfer-Skripte für
-[NetBox](https://github.com/netbox-community/netbox) - größtenteils
-geschrieben, um ein konkretes Problem im eigenen privaten/kleinen
-NetBox-Setup zu lösen, und hier geteilt, falls sie für jemand anderen mit
-einem ähnlichen Problem ebenfalls nützlich sind.
+## First steps
 
-Es gibt keinen großen Plan oder Roadmap dahinter. Skripte kommen dazu,
-sobald ein neuer, in sich abgeschlossener Bedarf entsteht. Jedes lebt in
-seinem eigenen Unterordner mit eigener README, die beschreibt, was es tut
-und wie man es einrichtet - diese oberste README ist nur der Einstiegspunkt.
+The commands below assume `cd /opt/netbox/netbox` and an active virtual
+environment.
 
-### Skripte in diesem Repo
+1. In Technitium, create a separate user and an API token. "View" on DhcpServer is
+   enough for now, and new users usually have it.
+2. Store the token in a file that only NetBox can read.
+3. Add the server to `PLUGINS_CONFIG`. [configuration.example.py](configuration.example.py)
+   shows all settings.
 
-- [`dhcp-lease-sync/`](./dhcp-lease-sync) - synchronisiert dynamische
-  (nicht reservierte) DHCP-Leases eines Technitium DNS Servers nach NetBox
-  IPAM als getaggte, automatisch verwaltete `IPAddress`-Objekte, und
-  entfernt sie wieder, sobald der Lease weg ist.
+   ```python
+   PLUGINS_CONFIG = {
+       "netbox_dhcp_bridge": {
+           "servers": {
+               "dhcp1": {  # name of the DHCP server in NetBox
+                   "type": "technitium",
+                   "scopes": {"192.0.2.0/24": "lan"},  # prefix: scope name
+                   "options": {
+                       "url": "https://dhcp1.example.com:53443",
+                       "token": {"file": "/etc/netbox/secrets/dhcp1-token"},
+                   },
+               },
+           },
+       },
+   }
+   ```
 
-(Es können mit der Zeit weitere dazukommen - Details jeweils in der README
-des entsprechenden Unterordners.)
+4. Check the connection and look at the planned changes. Both only read:
 
-### Für wen das gedacht ist
+       python3 manage.py dhcp_bridge_check
+       python3 manage.py dhcp_bridge_sync -v 2
 
-Für alle, die NetBox in einem Homelab oder kleinen Betrieb betreiben und
-in einem dieser Skripte ein Problem gelöst finden, das sie auch haben.
-Nimm mit, was nützlich ist, pass es an, ignorier den Rest. Issues/PRs sind
-willkommen, aber erwarte bitte keinen Enterprise-Support - siehe
-Haftungsausschluss unten.
+5. If the changes are right, give the user "Modify" as well, set `"dry_run": False`
+   for the server and run:
 
-### Autorenschaft & Haftungsausschluss
+       python3 manage.py dhcp_bridge_sync --apply
 
-Der Großteil des Codes in diesem Repo wurde von **Claude** (Anthropics
-KI-Assistent) geschrieben, basierend auf Anforderungen, Praxistests und
-Iteration, die interaktiv mit **elvito** durchgeführt wurden. Das sind
-persönliche Hobby-Projekt-Tools, gebaut und getestet gegen ein
-spezifisches privates/kleines NetBox-Setup - keine professionell
-auditierte oder offiziell supportete Software.
+6. Turn on the [automatic sync](#automatic-sync).
 
-**Keine Gewährleistung, keine Haftung.** Alles in diesem Repo wird "wie
-besehen" bereitgestellt, ohne jegliche ausdrückliche oder stillschweigende
-Gewährleistung (die formalen Bedingungen stehen in der `LICENSE`-Datei).
-Die Nutzung erfolgt vollständig auf eigene Gefahr. Weder der/die Autor(en)
-noch die KI, die beim Schreiben dieses Codes geholfen hat, übernehmen
-Verantwortung für Datenverlust, Fehlkonfigurationen, Netzwerkausfälle oder
-sonstige Schäden, die aus der Nutzung dieser Skripte entstehen könnten.
-Lies den Code, verstehe, was er tut, und teste gründlich (die meisten
-Skripte hier unterstützen genau aus diesem Grund einen `dry_run`-Modus) in
-deiner eigenen Umgebung, bevor du dich für irgendetwas Wichtiges darauf
-verlässt.
+Always run `python3 manage.py check` before you restart NetBox. A typing error in
+`configuration.py` keeps it from starting.
+
+### Taking over existing reservations
+
+Entries without the marker of the plugin are never changed. If NetBox has exactly
+the same reservation, you can take the entry over:
+
+    python3 manage.py dhcp_bridge_sync --adopt            # show
+    python3 manage.py dhcp_bridge_sync --adopt --apply    # take over
+
+Each entry is removed and added once to set the marker, which replaces an existing
+comment. If the entry differs from NetBox, it is reported as a conflict and you have
+to correct one side. Automatic syncs never take over entries.
+
+## Settings
+
+| Setting          | Default                         | Meaning                                              |
+|------------------|---------------------------------|------------------------------------------------------|
+| `servers`        | `{}`                            | DHCP servers, by their name in NetBox                |
+| `dry_run`        | `True`                          | Only report changes                                  |
+| `max_deletes`    | `5`                             | Stop if one sync would delete more entries per scope |
+| `allow_empty`    | `False`                         | Allow removing the last managed entry in a scope     |
+| `managed_marker` | `Managed by NetBox DHCP Bridge` | Text that marks entries owned by the plugin          |
+| `interval`       | `0`                             | Minutes between automatic syncs, `0` for off         |
+| `sync_on_change` | `False`                         | Sync shortly after a change in NetBox                |
+| `notify`         | `None`                          | Where to report failures                             |
+
+`dry_run`, `max_deletes`, `allow_empty` and `managed_marker` can also be set for a
+single server. Do not change the marker later: the plugin would no longer recognize
+its own entries.
+
+Options and headers can be read from an environment variable with `{"env": "NAME"}`
+or from a file with `{"file": "/path"}`. Use this for tokens.
+
+### Technitium DNS Server
+
+| Option    | Default  | Meaning                                                   |
+|-----------|----------|-----------------------------------------------------------|
+| `url`     | required | Address of the web console, e.g. `https://host:53443`     |
+| `token`   | required | API token                                                 |
+| `verify`  | `True`   | `True`, `False` or the path to a certificate or CA bundle |
+| `timeout` | `10`     | Seconds to wait for an answer                             |
+
+The comment of a reservation holds the marker, so notes added there are lost when
+the plugin updates the entry.
+
+If "Enable DNS Updates" is on for the scope, Technitium deletes the A and PTR records
+of a host when its reservation is removed and creates new ones when it is added. This
+also affects records written by other tools, and it happens with every update and
+takeover. Turn the option off if NetBox provides your DNS records.
+
+## Automatic sync
+
+```python
+"interval": 30,
+"sync_on_change": True,
+```
+
+Use both together, then restart `netbox` and `netbox-rq`. A change in NetBox starts a
+sync about ten seconds later, and the interval catches changes that were missed. Runs
+appear under Operations > Jobs with their log. Servers with `dry_run` on are only
+checked.
+
+### Notifications
+
+```python
+"notify": {
+    "url": "https://gotify.example.com/message",
+    "headers": {"X-Gotify-Key": {"file": "/etc/netbox/secrets/gotify"}},
+},
+```
+
+The plugin sends a JSON object with `title`, `message` and `priority` when an automatic
+sync fails and again when it works. It cannot report that `netbox-rq` itself is down.
+Conflicts and incomplete reservations are only written to the job log.
+
+## Good to know
+
+- **More than `max_deletes` deletions:** The sync stops and changes nothing in that
+  scope. If you removed the reservations on purpose, run
+  `dhcp_bridge_sync --apply --max-deletes N` once.
+- **Incomplete reservations:** Without an IPv4 or hardware address, a reservation is
+  skipped and reported. Its entry on the DHCP server stays.
+- **One failing scope** does not stop the others.
+- **If NetBox is down,** the DHCP server keeps working with its last state.
+
+## Writing an adapter
+
+An adapter connects one type of DHCP server. Implement `list`, `add` and `remove` as
+described in [base.py](netbox_dhcp_bridge/sync/adapters/base.py).
+[memory.py](netbox_dhcp_bridge/sync/adapters/memory.py) is a minimal example. Comparing,
+limits and rollback are handled by the plugin. Adapters can live in their own package
+and are found through the `netbox_dhcp_bridge.adapters` entry point group.
+
+## Development
+
+The sync engine and the adapters are tested without NetBox:
+
+    pip install -e ".[dev]"
+    ruff check .
+    pytest
+
+The tests in `tests_netbox` need NetBox with both plugins installed:
+
+    cd /opt/netbox/netbox
+    PYTHONPATH=/path/to/this/repository python3 manage.py test tests_netbox
+
+`tests/test_technitium.py` can also run against a real server. The file explains how.
+
+## License
+
+[MIT](LICENSE)
